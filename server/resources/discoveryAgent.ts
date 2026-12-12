@@ -756,8 +756,8 @@ async function loadFromSupabaseIfAvailable(
       });
     }
     return items;
-  } catch {
-    return [];
+  } catch (error) {
+    throw error;
   }
 }
 
