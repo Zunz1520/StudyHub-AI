@@ -110,7 +110,7 @@ export default function DiscoveredResourcesPanel({
           </h3>
           {!compact && (
             <p className="text-[11px] text-[#858579] dark:text-[#9BA59B] mt-0.5">
-              Đường dẫn gốc đã được xác minh tự động theo đúng môn, lớp và bộ sách.
+              Chỉ hiển thị liên kết đã được duyệt và lưu sẵn trong kho học liệu.
             </p>
           )}
         </div>
@@ -120,14 +120,14 @@ export default function DiscoveredResourcesPanel({
           onClick={() => runDiscovery(true)}
           disabled={loading}
           className="px-2.5 py-1 rounded-lg bg-[#FCFCF9] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] text-[11px] font-medium text-[#244B3B] dark:text-[#D5EBE1] hover:border-[#087D60] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 shrink-0"
-          title="Tìm lại đường dẫn mới nhất"
+          title="Tải lại tài liệu đã lưu trong kho học liệu"
         >
           {loading ? (
             <Loader2 className="w-3 h-3 animate-spin text-[#087D60]" />
           ) : (
             <RefreshCw className="w-3 h-3 text-[#087D60]" />
           )}
-          <span>{loading ? "Đang tìm..." : "Tìm lại"}</span>
+          <span>{loading ? "Đang tải..." : "Tải lại"}</span>
         </button>
       </div>
 
@@ -135,7 +135,7 @@ export default function DiscoveredResourcesPanel({
         <div className="py-4 px-3 rounded-xl bg-[#FCFCF9] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] flex items-center gap-2.5 text-xs text-[#858579] dark:text-[#9BA59B]">
           <Loader2 className="w-4 h-4 animate-spin text-[#087D60] shrink-0" />
           <span>
-            Đang tự động tìm & xác minh đường dẫn gốc từ Loigiaihay và VietJack...
+            Đang tải tài liệu đã xác minh từ kho học liệu StudyHub...
           </span>
         </div>
       ) : errorMessage ? (
@@ -148,7 +148,7 @@ export default function DiscoveredResourcesPanel({
           <BookOpen className="w-4 h-4 shrink-0 mt-0.5 text-[#858579]" />
           <span>
             {result?.message ||
-              "Chưa tìm thấy đường dẫn bài học phù hợp trên Loigiaihay hoặc VietJack cho bài học này."}
+              "Kho học liệu chưa có liên kết đã xác minh cho bài học này."}
           </span>
         </div>
       ) : (
