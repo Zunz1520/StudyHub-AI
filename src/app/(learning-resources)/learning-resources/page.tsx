@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   BookOpen,
   Search,
@@ -8,28 +8,19 @@ import {
   Trash2,
   Loader2,
   AlertCircle,
-  AlertTriangle,
   ShieldCheck,
-  CheckCircle2,
+  BookMarked,
+  ChevronDown,
+  ChevronRight,
+  RefreshCw,
 } from "lucide-react";
 import { type Profile } from "../../../lib/supabase";
 import { apiFetch } from "../../../lib/apiClient";
 import { useAuth } from "../../../contexts/AuthContext";
-import { localDataProvider } from "../../../data/LocalDataProvider";
-import AuthStateNotice, {
-  isAuthBlockedStatus,
-} from "../../../components/AuthStateNotice";
-import { EditorialCard, EditorialBadge } from "../../../components/ui/EditorialPrimitives";
-import type {
-  EducationLevel,
-  LearningResource,
-} from "../../../types/diagnosis";
-import { DEV_SAMPLE_LEARNING_RESOURCES, DEV_SAMPLE_LESSONS } from "./devSampleResources";
+import AuthStateNotice, { isAuthBlockedStatus } from "../../../components/AuthStateNotice";
+import { EditorialBadge } from "../../../components/ui/EditorialPrimitives";
+import type { LearningResource } from "../../../types/diagnosis";
 import AdminResourceModal from "./AdminResourceModal";
-import {
-  getGradeScopeBadge,
-  GRADE_SCOPE_BANNER_NOTICE,
-} from "../../../config/curriculumScope";
 
 interface LearningResourcesPageProps {
   profile: Profile | null;
@@ -37,25 +28,44 @@ interface LearningResourcesPageProps {
 }
 
 const SUBJECT_OPTIONS = [
-  "Toán học",
-  "Vật lý",
-  "Hóa học",
-  "Sinh học",
-  "Tin học",
-  "Tiếng Anh",
+  { name: "Toán học", short: "Toán", icon: "∑", description: "Đại số, hình học và tư duy toán học" },
+  { name: "Vật lý", short: "Vật lí", icon: "⚛", description: "Chuyển động, năng lượng và các định luật vật lí" },
+  { name: "Hóa học", short: "Hóa", icon: "⚗", description: "Nguyên tử, liên kết và phản ứng hóa học" },
+  { name: "Sinh học", short: "Sinh", icon: "⌘", description: "Tế bào, cơ thể và thế giới sống" },
+  { name: "Tin học", short: "Tin", icon: "</>", description: "Thông tin, dữ liệu và tư duy máy tính" },
+  { name: "Tiếng Anh", short: "Anh", icon: "文", description: "Từ vựng, ngữ pháp và kỹ năng ngôn ngữ" },
 ] as const;
 
-const GRADE_OPTIONS = [6, 7, 8, 9, 10, 11, 12];
+const TEXTBOOK_SERIES = "Kết nối tri thức với cuộc sống";
+const VERIFIED_HOSTS = ["loigiaihay.com", "vietjack.com"];
 
-const TEXTBOOK_SERIES_OPTIONS = [
-  "Kết nối tri thức với cuộc sống",
-  "Chân trời sáng tạo",
-  "Cánh diều",
-];
+type Curriculum = { id: string; title: string; subject: string; grade: number; textbook_series: string };
+type KnowledgeNode = {
+  id: string;
+  code: string;
+  title: string;
+  node_type: string;
+  parent_id: string | null;
+  sort_order: number;
+  summary?: string | null;
+  verification_status?: string;
+};
+type LessonItem = KnowledgeNode & { resources: LearningResource[] };
+type ChapterItem = KnowledgeNode & { lessons: LessonItem[] };
 
-export default function LearningResourcesPage({
-  onOpenAuth,
-}: LearningResourcesPageProps) {
+function isSafeVerifiedResource(resource: LearningResource): boolean {
+  if (resource.verification_status !== "verified" || resource.pipeline_status !== "LINK_VERIFIED") return false;
+  const url = resource.canonical_url || resource.source_url;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\\./, "");
+    return parsed.protocol === "https:" && VERIFIED_HOSTS.includes(host);
+  } catch {
+    return false;
+  }
+}
+
+export default function LearningResourcesPage({ onOpenAuth }: LearningResourcesPageProps) {
   const {
     status: authStatus,
     mode: authMode,
@@ -66,30 +76,17 @@ export default function LearningResourcesPage({
     sessionEpoch,
   } = useAuth();
 
-  const [educationLevel, setEducationLevel] = useState<EducationLevel>("high_school");
-  const [grade, setGrade] = useState<number>(10);
   const [subject, setSubject] = useState<string>("Toán học");
-  const [textbookSeries, setTextbookSeries] = useState<string>("");
-  const [searchQuery, setSearchQuery] = useState<string>("");
-  const [selectedResourceType, setSelectedResourceType] = useState<string>("");
-
+  const [searchQuery, setSearchQuery] = useState("");
+  const [curriculum, setCurriculum] = useState<Curriculum | null>(null);
+  const [chapters, setChapters] = useState<ChapterItem[]>([]);
   const [resources, setResources] = useState<LearningResource[]>([]);
-  const [lessonsList, setLessonsList] = useState<
-    Array<{ id: string; code: string; title: string; subject?: string; grade?: number }>
-  >([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [lessonsList, setLessonsList] = useState<Array<{ id: string; code: string; title: string; subject?: string; grade?: number }>>([]);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [isUsingSampleData, setIsUsingSampleData] = useState<boolean>(false);
-
-  const [adminModalResource, setAdminModalResource] = useState<LearningResource | null | undefined>(
-    undefined
-  );
+  const [expandedChapter, setExpandedChapter] = useState<string | null>(null);
+  const [adminModalResource, setAdminModalResource] = useState<LearningResource | null | undefined>(undefined);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-
-  const [extractUrl, setExtractUrl] = useState<string>("");
-  const [extractingUrl, setExtractingUrl] = useState<boolean>(false);
-  const [extractFeedback, setExtractFeedback] = useState<any>(null);
-  const [extractError, setExtractError] = useState<string | null>(null);
 
   const isAuthBlocked =
     authStatus === "INITIALIZING" ||
@@ -104,169 +101,117 @@ export default function LearningResourcesPage({
     authzVerified &&
     !isDemoMode &&
     supabaseConfigured &&
-    (appRole === "admin" ||
-      appRole === "super_admin" ||
-      appRole === "content_manager");
+    (appRole === "admin" || appRole === "super_admin" || appRole === "content_manager");
 
-  useEffect(() => {
-    setError(null);
-    setConfirmDeleteId(null);
-    setAdminModalResource(undefined);
-  }, [sessionEpoch]);
-
-  // Load real curriculum lessons for AdminResourceModal selector
-  useEffect(() => {
-    if (isAuthBlocked) {
-      setLessonsList([]);
-      return;
-    }
-
-    if (!supabaseConfigured) {
-      setLessonsList(DEV_SAMPLE_LESSONS);
-      return;
-    }
-
-    if (authStatus !== "AUTHENTICATED" || isDemoMode || !canManage) {
-      setLessonsList([]);
-      return;
-    }
-
-    let cancelled = false;
-    async function loadCurriculumLessons() {
-      try {
-        const curriculaRes = await apiFetch<{ curricula: Array<{ id: string; subject: string; grade: number }> }>(
-          `/api/diagnosis/curricula?subject=${encodeURIComponent(subject)}&grade=${grade}`,
-          { requireAuth: true }
-        );
-        const curricula = curriculaRes?.curricula || [];
-        if (curricula.length === 0) {
-          if (!cancelled) setLessonsList([]);
-          return;
-        }
-        const nodesLists = await Promise.all(
-          curricula.slice(0, 3).map(async (c) => {
-            const nodeRes = await apiFetch<{ nodes: Array<{ id: string; code: string; title: string }> }>(
-              `/api/diagnosis/knowledge-nodes?curriculum_id=${encodeURIComponent(c.id)}&node_type=lesson`,
-              { requireAuth: true }
-            );
-            return (nodeRes?.nodes || []).map((n) => ({
-              id: n.id,
-              code: n.code,
-              title: n.title,
-              subject: c.subject,
-              grade: c.grade,
-            }));
-          })
-        );
-        const flattened = nodesLists.flat();
-        if (!cancelled) {
-          setLessonsList(flattened);
-        }
-      } catch {
-        if (!cancelled) setLessonsList([]);
-      }
-    }
-    loadCurriculumLessons();
-    return () => {
-      cancelled = true;
-    };
-  }, [isAuthBlocked, supabaseConfigured, authMode, authStatus, isDemoMode, canManage, subject, grade, sessionEpoch]);
-
-  const fetchResources = useCallback(async () => {
+  const loadLibrary = async () => {
     if (isAuthBlocked) {
       setLoading(false);
-      setError(null);
-      setIsUsingSampleData(false);
+      setChapters([]);
       setResources([]);
       return;
     }
-
     setLoading(true);
     setError(null);
-
-    if (isDemoMode) {
-      setIsUsingSampleData(false);
-      try {
-        const allDemo = await localDataProvider.listResources();
-        const combined = allDemo.length > 0 ? allDemo : DEV_SAMPLE_LEARNING_RESOURCES;
-        const filtered = combined.filter((r) => {
-          const curr = r.lesson?.curriculum;
-          if (!curr) return true;
-          if (curr.grade !== grade) return false;
-          if (curr.subject !== subject) return false;
-          if (textbookSeries && curr.textbook_series !== textbookSeries) return false;
-          if (searchQuery.trim()) {
-            const q = searchQuery.trim().toLowerCase();
-            const match =
-              r.source_name.toLowerCase().includes(q) ||
-              (r.lesson?.title || "").toLowerCase().includes(q) ||
-              (r.usage_notes || "").toLowerCase().includes(q);
-            if (!match) return false;
-          }
-          return true;
-        });
-        setResources(filtered);
-      } catch (err: any) {
-        setError(err.message || "Lỗi tải dữ liệu học liệu Demo.");
-        setResources([]);
-      } finally {
-        setLoading(false);
-      }
-      return;
-    }
-
-    if (!supabaseConfigured) {
-      setIsUsingSampleData(true);
+    if (isDemoMode || !supabaseConfigured) {
+      setCurriculum(null);
+      setChapters([]);
+      setResources([]);
+      setLessonsList([]);
+      setError("Thư viện chương trình chính thức cần phiên đăng nhập Supabase đã xác thực. Chế độ Demo không sử dụng dữ liệu mẫu để giả lập mục lục SGK.");
       setLoading(false);
-      const filtered = DEV_SAMPLE_LEARNING_RESOURCES.filter((r) => {
-        const curr = r.lesson?.curriculum;
-        if (!curr) return true;
-        if (curr.grade !== grade) return false;
-        if (curr.subject !== subject) return false;
-        if (textbookSeries && curr.textbook_series !== textbookSeries) return false;
-        if (searchQuery.trim()) {
-          const q = searchQuery.trim().toLowerCase();
-          const match =
-            r.source_name.toLowerCase().includes(q) ||
-            (r.lesson?.title || "").toLowerCase().includes(q) ||
-            (r.usage_notes || "").toLowerCase().includes(q);
-          if (!match) return false;
-        }
-        return true;
-      });
-      setResources(filtered);
       return;
     }
-
-    setIsUsingSampleData(false);
     try {
-      const params = new URLSearchParams({
-        grade: String(grade),
+      const query = new URLSearchParams({
         subject,
+        grade: "10",
+        textbook_series: TEXTBOOK_SERIES,
       });
-      if (textbookSeries) {
-        params.set("textbook_series", textbookSeries);
-      }
-      if (searchQuery.trim()) {
-        params.set("search", searchQuery.trim());
+      const [curriculaResponse, resourcesResponse] = await Promise.all([
+        apiFetch<{ curricula: Curriculum[] }>(`/api/diagnosis/curricula?${query.toString()}`, { requireAuth: true }),
+        apiFetch<{ resources: LearningResource[] }>(`/api/learning-resources?${query.toString()}`, { requireAuth: true }),
+      ]);
+
+      const matchingCurriculum = (curriculaResponse.curricula || []).find(
+        (item) => item.grade === 10 && item.subject === subject && item.textbook_series === TEXTBOOK_SERIES
+      );
+      const verifiedResources = (resourcesResponse.resources || []).filter(isSafeVerifiedResource);
+      setResources(verifiedResources);
+
+      if (!matchingCurriculum) {
+        setCurriculum(null);
+        setChapters([]);
+        setLessonsList([]);
+        setExpandedChapter(null);
+        return;
       }
 
-      const data = await apiFetch<{ resources: LearningResource[]; total: number }>(
-        `/api/learning-resources?${params.toString()}`,
+      setCurriculum(matchingCurriculum);
+      const nodeResponse = await apiFetch<{ nodes: KnowledgeNode[] }>(
+        `/api/diagnosis/knowledge-nodes?curriculum_id=${encodeURIComponent(matchingCurriculum.id)}`,
         { requireAuth: true }
       );
-      setResources(data.resources || []);
+      const nodes = nodeResponse.nodes || [];
+      const chapterNodes = nodes
+        .filter((node) => node.node_type === "chapter")
+        .sort((a, b) => a.sort_order - b.sort_order);
+      const lessonNodes = nodes.filter((node) => node.node_type === "lesson");
+      const mappedChapters = chapterNodes.map((chapter) => ({
+        ...chapter,
+        lessons: lessonNodes
+          .filter((lesson) => lesson.parent_id === chapter.id)
+          .sort((a, b) => a.sort_order - b.sort_order)
+          .map((lesson) => ({
+            ...lesson,
+            resources: verifiedResources.filter((resource) => resource.lesson_id === lesson.id),
+          })),
+      }));
+      setChapters(mappedChapters);
+      setLessonsList(lessonNodes.map((lesson) => ({
+        id: lesson.id,
+        code: lesson.code,
+        title: lesson.title,
+        subject,
+        grade: 10,
+      })));
+      setExpandedChapter((current) => current && mappedChapters.some((chapter) => chapter.id === current)
+        ? current
+        : mappedChapters[0]?.id ?? null);
     } catch (err: any) {
-      setError(err.message || "Lỗi tải dữ liệu học liệu.");
+      setError(err?.message || "Không thể tải thư viện học liệu. Vui lòng thử lại.");
+      setCurriculum(null);
+      setChapters([]);
       setResources([]);
+      setLessonsList([]);
     } finally {
       setLoading(false);
     }
-  }, [isAuthBlocked, isDemoMode, supabaseConfigured, authMode, grade, subject, textbookSeries, searchQuery]);
+  };
 
   useEffect(() => {
-    fetchResources();
-  }, [fetchResources, sessionEpoch]);
+    setAdminModalResource(undefined);
+    setConfirmDeleteId(null);
+    loadLibrary();
+    // loadLibrary is intentionally rerun only when the selected subject/session changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subject, sessionEpoch, isAuthBlocked]);
+
+  const visibleChapters = useMemo(() => {
+    const q = searchQuery.trim().toLocaleLowerCase("vi");
+    if (!q) return chapters;
+    return chapters.map((chapter) => ({
+      ...chapter,
+      lessons: chapter.lessons.filter((lesson) =>
+        [lesson.title, lesson.code, lesson.summary || ""].join(" ").toLocaleLowerCase("vi").includes(q)
+      ),
+    })).filter((chapter) =>
+      chapter.title.toLocaleLowerCase("vi").includes(q) || chapter.lessons.length > 0
+    );
+  }, [chapters, searchQuery]);
+
+  const totalLessons = chapters.reduce((sum, chapter) => sum + chapter.lessons.length, 0);
+  const totalLinks = chapters.reduce((sum, chapter) =>
+    sum + chapter.lessons.reduce((lessonSum, lesson) => lessonSum + lesson.resources.length, 0), 0);
 
   const handleDeleteResource = async (id: string) => {
     try {
@@ -275,452 +220,249 @@ export default function LearningResourcesPage({
         requireAuth: true,
       });
       setConfirmDeleteId(null);
-      fetchResources();
+      await loadLibrary();
     } catch (err: any) {
-      setError(err.message || "Lỗi khi xóa liên kết học liệu.");
+      setError(err?.message || "Không thể xóa liên kết học liệu.");
       setConfirmDeleteId(null);
     }
   };
 
-  const handleExtractUrlSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setExtractError(null);
-    setExtractFeedback(null);
-    const trimmed = extractUrl.trim();
-    if (!trimmed || (!trimmed.startsWith("http://") && !trimmed.startsWith("https://"))) {
-      setExtractError("Vui lòng nhập URL hợp lệ bắt đầu bằng http:// hoặc https://.");
-      return;
-    }
-    if (isDemoMode || !supabaseConfigured) {
-      setExtractError(
-        "Trích xuất & xác minh URL bên ngoài cần kết nối tài khoản xác thực để máy chủ kiểm tra an toàn SSRF và đọc HTML trực tiếp."
-      );
-      return;
-    }
-    setExtractingUrl(true);
-    try {
-      const res = await apiFetch<{ extraction: any }>("/api/learning-resources/extract-url", {
-        method: "POST",
-        requireAuth: true,
-        body: JSON.stringify({
-          url: trimmed,
-          subject,
-          grade,
-        }),
-      });
-      setExtractFeedback(res.extraction);
-    } catch (err: any) {
-      setExtractError(err?.message || "Không thể trích xuất kiến thức từ URL này.");
-    } finally {
-      setExtractingUrl(false);
-    }
-  };
-
-  const filteredResources = useMemo(() => {
-    if (!selectedResourceType) return resources;
-    return resources.filter((r) => r.resource_type === selectedResourceType);
-  }, [resources, selectedResourceType]);
-
   return (
-    <div className="flex-1 flex flex-col h-full bg-[#F5F3E8] dark:bg-[#141A16] overflow-y-auto p-4 sm:p-6 lg:p-8 custom-scrollbar">
-      <div className="max-w-7xl mx-auto w-full space-y-6">
-        {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-4 bg-[#FCFCF9] dark:bg-[#1E2721] p-6 rounded-2xl border border-[#E7E5DB] dark:border-[#2B3730]">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <EditorialBadge tone="sage">EXTERNAL_REFERENCE · 6 Môn GDPT 2018</EditorialBadge>
-              {isUsingSampleData && (
-                <EditorialBadge tone="amber">Dữ liệu mẫu tham khảo</EditorialBadge>
-              )}
+    <div className="flex-1 h-full overflow-y-auto bg-[#F5F3E8] dark:bg-[#141A16] p-4 sm:p-6 lg:p-8 custom-scrollbar">
+      <div className="mx-auto w-full max-w-7xl space-y-6">
+        <header className="rounded-3xl border border-[#E7E5DB] dark:border-[#2B3730] bg-[#FCFCF9] dark:bg-[#1E2721] p-6 sm:p-8">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="max-w-3xl space-y-3">
+              <EditorialBadge tone="sage">STUDYHUB KNOWLEDGE LIBRARY · LỚP 10</EditorialBadge>
+              <h1 className="font-serif text-3xl sm:text-4xl font-semibold tracking-tight text-[#30342F] dark:text-[#F1EFE6]">
+                Thư viện học liệu
+              </h1>
+              <p className="text-sm leading-6 text-[#858579] dark:text-[#9BA59B]">
+                Tra cứu chương trình Kết nối tri thức lớp 10 và mở tài liệu tham khảo từ các nguồn đã được StudyHub kiểm tra.
+                Thư viện chỉ lưu thông tin bài học và đường dẫn nguồn, không sao chép nội dung bên thứ ba.
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E4EEE9] dark:bg-[#23382E] px-3 py-1.5 text-xs text-[#244B3B] dark:text-[#BCE2D1]">
+                  <ShieldCheck className="h-3.5 w-3.5" /> Chỉ URL đã xác minh
+                </span>
+                <span className="rounded-full bg-[#F3F1E6] dark:bg-[#18201B] px-3 py-1.5 text-xs text-[#858579]">
+                  Không gọi AI khi tra cứu
+                </span>
+              </div>
             </div>
-            <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#30342F] dark:text-[#F1EFE6]">
-              Thư viện Học liệu & Liên kết Tham khảo Ngoài
-            </h1>
-            <p className="text-xs sm:text-sm text-[#858579] dark:text-[#9BA59B] max-w-2xl leading-relaxed">
-              Tra cứu các liên kết học liệu đã kiểm định theo 6 môn học (Toán học, Vật lý, Hóa học, Sinh học, Tin học, Tiếng Anh). Liên kết ngoài chỉ hiển thị điều hướng nguồn gốc, không sao chép nội dung bên thứ ba.
-            </p>
+            {canManage && (
+              <button
+                type="button"
+                onClick={() => setAdminModalResource(null)}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#087D60] px-4 py-3 text-sm font-medium text-white transition hover:bg-[#06664F]"
+              >
+                <Plus className="h-4 w-4" /> Thêm liên kết
+              </button>
+            )}
           </div>
-
-          {canManage && (
-            <button
-              type="button"
-              onClick={() => setAdminModalResource(null)}
-              className="px-4 py-2.5 bg-[#087D60] hover:bg-[#244B3B] dark:bg-[#17A17D] text-white text-xs font-medium rounded-xl flex items-center gap-2 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Thêm & Xác minh URL</span>
-            </button>
-          )}
-        </div>
+        </header>
 
         {isAuthBlocked ? (
           <AuthStateNotice
             onOpenAuth={onOpenAuth}
-            title="Thư viện Học liệu & Liên kết Tham khảo"
-            unauthenticatedMessage="Vui lòng đăng nhập tài khoản Supabase để tra cứu học liệu GDPT 2018."
+            title="Thư viện học liệu"
+            unauthenticatedMessage="Vui lòng đăng nhập để xem danh mục bài học và tài liệu tham khảo."
           />
         ) : (
           <>
-            {/* Filter Controls Bar */}
-            <div className="bg-[#F3F1E6] dark:bg-[#18201B] p-4 sm:p-5 rounded-2xl border border-[#E7E5DB] dark:border-[#2B3730] space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <div className="space-y-1">
-                  <label className="text-[11px] font-semibold uppercase tracking-wider text-[#858579]">
-                    Cấp học & Khối lớp ({educationLevel === "middle_school" ? "THCS" : "THPT"})
-                  </label>
-              <select
-                value={grade}
-                onChange={(e) => {
-                  const g = Number(e.target.value);
-                  setGrade(g);
-                  setEducationLevel(g <= 9 ? "middle_school" : "high_school");
-                }}
-                className="w-full px-3 py-2 rounded-xl bg-[#FCFCF9] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] text-xs text-[#30342F] dark:text-[#F1EFE6] outline-none focus:border-[#087D60]"
-              >
-                {GRADE_OPTIONS.map((g) => (
-                  <option key={g} value={g}>
-                    Lớp {g} ({g <= 9 ? "THCS" : "THPT"} · {getGradeScopeBadge(g)})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-[11px] font-semibold uppercase tracking-wider text-[#858579]">
-                Môn học
-              </label>
-              <select
-                value={subject}
-                onChange={(e) => setSubject(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-[#FCFCF9] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] text-xs text-[#30342F] dark:text-[#F1EFE6] outline-none focus:border-[#087D60]"
-              >
-                {SUBJECT_OPTIONS.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-[11px] font-semibold uppercase tracking-wider text-[#858579]">
-                Bộ sách giáo khoa
-              </label>
-              <select
-                value={textbookSeries}
-                onChange={(e) => setTextbookSeries(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-[#FCFCF9] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] text-xs text-[#30342F] dark:text-[#F1EFE6] outline-none focus:border-[#087D60]"
-              >
-                <option value="">Tất cả bộ sách</option>
-                {TEXTBOOK_SERIES_OPTIONS.map((series) => (
-                  <option key={series} value={series}>
-                    {series}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-[11px] font-semibold uppercase tracking-wider text-[#858579]">
-                Loại tài liệu
-              </label>
-              <select
-                value={selectedResourceType}
-                onChange={(e) => setSelectedResourceType(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-[#FCFCF9] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] text-xs text-[#30342F] dark:text-[#F1EFE6] outline-none focus:border-[#087D60]"
-              >
-                <option value="">Tất cả loại học liệu</option>
-                <option value="textbook_solution">Giải bài tập SGK</option>
-                <option value="video_lecture">Video bài giảng</option>
-                <option value="practice_quiz">Trắc nghiệm ôn tập</option>
-                <option value="reference_article">Bài viết tham khảo</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="relative flex items-center">
-            <Search className="w-4 h-4 text-[#858579] absolute left-3.5" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Tìm kiếm theo tên nguồn, ghi chú bản quyền hoặc từ khóa bài học..."
-              className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-[#FCFCF9] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] text-xs text-[#30342F] dark:text-[#F1EFE6] placeholder-[#858579] outline-none focus:border-[#087D60]"
-            />
-          </div>
-        </div>
-
-        {/* URL Extraction & Verification Pipeline Card */}
-        <div className="bg-[#FCFCF9] dark:bg-[#1E2721] p-4 sm:p-5 rounded-2xl border border-[#E7E5DB] dark:border-[#2B3730] space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="font-serif text-base font-semibold text-[#30342F] dark:text-[#F1EFE6] flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-[#087D60]" />
-                <span>Xác minh URL & Trích xuất Đơn vị Kiến thức</span>
-              </h2>
-              <p className="text-[11px] text-[#858579] dark:text-[#9BA59B]">
-                Quy trình 6 bước: Khám phá nguồn → Giải quyết URL → Trích xuất → Kiểm định → Tổng hợp tóm tắt chuẩn bản quyền → Lưu trữ chống trùng lặp
-              </p>
-            </div>
-          </div>
-
-          <form onSubmit={handleExtractUrlSubmit} className="flex flex-col sm:flex-row gap-2.5">
-            <input
-              type="url"
-              value={extractUrl}
-              onChange={(e) => setExtractUrl(e.target.value)}
-              placeholder={`Dán URL bài học ${subject} Lớp ${grade} (https://...) để kiểm định và tổng hợp kiến thức`}
-              className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#F5F3E8] dark:bg-[#141A16] border border-[#E7E5DB] dark:border-[#2B3730] text-xs text-[#30342F] dark:text-[#F1EFE6] placeholder-[#858579] outline-none focus:border-[#087D60]"
-            />
-            <button
-              type="submit"
-              disabled={extractingUrl}
-              className="px-4 py-2.5 rounded-xl bg-[#087D60] hover:bg-[#244B3B] text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50"
-            >
-              {extractingUrl ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <ShieldCheck className="w-3.5 h-3.5" />
-              )}
-              <span>Kiểm tra & Trích xuất</span>
-            </button>
-          </form>
-
-          {extractError && (
-            <div className="p-3 rounded-xl bg-[#F9E8E6] dark:bg-[#35201E] border border-[#E8C5C0] text-xs text-[#9E382E] dark:text-[#F0ABA4] flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{extractError}</span>
-            </div>
-          )}
-
-          {extractFeedback && (
-            <div
-              className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
-                extractFeedback.ok
-                  ? "bg-[#E4EEE9]/60 dark:bg-[#23382E]/50 border-[#087D60]/30 text-[#244B3B] dark:text-[#D5EBE1]"
-                  : "bg-[#F9E8E6] dark:bg-[#35201E] border-[#E8C5C0] text-[#9E382E] dark:text-[#F0ABA4]"
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
-                <span className="inline-flex items-center gap-1.5">
-                  {extractFeedback.ok ? (
-                    <CheckCircle2 className="w-4 h-4 text-[#087D60]" />
-                  ) : (
-                    <AlertTriangle className="w-4 h-4" />
-                  )}
-                  <span>
-                    {extractFeedback.status === "VERIFIED_AND_STORED"
-                      ? "Đã xác minh & lưu vào Kho Tri thức dùng chung"
-                      : extractFeedback.status === "DUPLICATE_SKIPPED"
-                        ? "Liên kết/Nội dung đã tồn tại (Chống trùng lặp Canonical/SHA-256)"
-                        : `Từ chối (${extractFeedback.rejectionCode})`}
-                  </span>
-                </span>
-                {Array.isArray(extractFeedback.stagesExecuted) && (
-                  <span className="text-[11px] font-mono">
-                    {extractFeedback.stagesExecuted.join(" → ")}
-                  </span>
-                )}
-              </div>
-
-              {extractFeedback.rejectionReason && (
-                <p className="text-[11px]">{extractFeedback.rejectionReason}</p>
-              )}
-
-              {extractFeedback.knowledgeUnit && (
-                <div className="pt-1.5 border-t border-[#087D60]/20 space-y-1 text-[11px]">
-                  <div className="font-semibold">
-                    {extractFeedback.knowledgeUnit.title} · {extractFeedback.knowledgeUnit.subject} Lớp{" "}
-                    {extractFeedback.knowledgeUnit.grade}
-                  </div>
-                  <p>{extractFeedback.knowledgeUnit.summary}</p>
-                  {Array.isArray(extractFeedback.knowledgeUnit.keyConcepts) &&
-                    extractFeedback.knowledgeUnit.keyConcepts.length > 0 && (
-                      <p>
-                        Khái niệm: {extractFeedback.knowledgeUnit.keyConcepts.slice(0, 4).join(" · ")}
-                      </p>
-                    )}
+            <section className="rounded-3xl border border-[#E7E5DB] dark:border-[#2B3730] bg-[#F3F1E6] dark:bg-[#18201B] p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#858579]">Chương trình đang hỗ trợ</p>
+                  <h2 className="mt-1 text-lg font-semibold text-[#30342F] dark:text-[#F1EFE6]">Lớp 10 · {TEXTBOOK_SERIES}</h2>
                 </div>
-              )}
-            </div>
-          )}
-        </div>
+                <span className="rounded-xl border border-[#D9D6C9] dark:border-[#34443A] bg-[#FCFCF9] dark:bg-[#1E2721] px-3 py-2 text-xs text-[#686D63] dark:text-[#B4B9AE]">
+                  GDPT 2018
+                </span>
+              </div>
 
-        {/* Resources Cards Grid */}
-        {loading ? (
-          <div className="py-20 flex flex-col items-center justify-center space-y-3">
-            <Loader2 className="w-8 h-8 animate-spin text-[#087D60]" />
-            <p className="text-xs text-[#858579]">Đang tải thư viện học liệu...</p>
-          </div>
-        ) : error ? (
-          <div className="p-6 rounded-2xl bg-[#F9E8E6] dark:bg-[#35201E] border border-[#E8C5C0] text-xs text-[#9E382E] flex items-center gap-3">
-            <AlertCircle className="w-5 h-5 shrink-0" />
-            <span>{error}</span>
-          </div>
-        ) : filteredResources.length === 0 ? (
-          <div className="py-16 text-center space-y-3 bg-[#FCFCF9] dark:bg-[#1E2721] rounded-2xl border border-[#E7E5DB] dark:border-[#2B3730]">
-            <BookOpen className="w-10 h-10 text-[#858579] mx-auto opacity-60" />
-            <h3 className="font-serif text-base font-semibold text-[#30342F] dark:text-[#F1EFE6]">
-              Chưa có liên kết ngoài đã xác minh cho {subject} Lớp {grade}
-            </h3>
-            <p className="text-xs text-[#858579] max-w-md mx-auto">
-              Thử đổi sang khối lớp/môn học khác hoặc thêm & xác minh URL bài học cụ thể nếu bạn có quyền quản trị.
-            </p>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {filteredResources.map((res) => {
-              const typeLabel =
-                res.resource_type === "textbook_solution"
-                  ? "Giải bài tập SGK"
-                  : res.resource_type === "video_lecture"
-                    ? "Video bài giảng"
-                    : res.resource_type === "practice_quiz"
-                      ? "Trắc nghiệm ôn tập"
-                      : "Bài viết tham khảo";
+              <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2">
+                {SUBJECT_OPTIONS.map((item) => {
+                  const active = subject === item.name;
+                  return (
+                    <button
+                      key={item.name}
+                      type="button"
+                      onClick={() => setSubject(item.name)}
+                      aria-pressed={active}
+                      className={`rounded-2xl border p-3 text-left transition ${active
+                        ? "border-[#087D60] bg-[#E4EEE9] dark:bg-[#23382E] shadow-sm"
+                        : "border-[#E7E5DB] dark:border-[#2B3730] bg-[#FCFCF9] dark:bg-[#1E2721] hover:border-[#A8B8AC]"}`}
+                    >
+                      <span className={`flex h-9 w-9 items-center justify-center rounded-xl text-sm font-semibold ${active ? "bg-[#087D60] text-white" : "bg-[#F3F1E6] dark:bg-[#18201B] text-[#68766C] dark:text-[#BCE2D1]"}`}>
+                        {item.icon}
+                      </span>
+                      <span className="mt-3 block text-sm font-semibold text-[#30342F] dark:text-[#F1EFE6]">{item.name}</span>
+                      <span className="mt-1 block text-[10px] leading-4 text-[#858579] dark:text-[#9BA59B]">{item.description}</span>
+                    </button>
+                  );
+                })}
+              </div>
 
-              const isLinkVerified =
-                res.pipeline_status === "LINK_VERIFIED" ||
-                (!res.pipeline_status && res.verification_status === "verified");
+              <div className="relative">
+                <Search className="absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-[#858579]" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder={`Tìm chương, tên bài hoặc mã bài trong môn ${subject}...`}
+                  className="w-full rounded-2xl border border-[#E7E5DB] dark:border-[#2B3730] bg-[#FCFCF9] dark:bg-[#1E2721] py-3 pl-11 pr-4 text-sm text-[#30342F] dark:text-[#F1EFE6] outline-none focus:border-[#087D60]"
+                />
+              </div>
+            </section>
 
-              const targetUrl = res.canonical_url || res.source_url;
+            <section className="grid grid-cols-3 gap-3">
+              <div className="rounded-2xl border border-[#E7E5DB] dark:border-[#2B3730] bg-[#FCFCF9] dark:bg-[#1E2721] p-4">
+                <p className="text-xs text-[#858579]">Chương</p>
+                <p className="mt-1 text-2xl font-semibold tabular-nums text-[#30342F] dark:text-[#F1EFE6]">{chapters.length}</p>
+              </div>
+              <div className="rounded-2xl border border-[#E7E5DB] dark:border-[#2B3730] bg-[#FCFCF9] dark:bg-[#1E2721] p-4">
+                <p className="text-xs text-[#858579]">Bài học</p>
+                <p className="mt-1 text-2xl font-semibold tabular-nums text-[#30342F] dark:text-[#F1EFE6]">{totalLessons}</p>
+              </div>
+              <div className="rounded-2xl border border-[#E7E5DB] dark:border-[#2B3730] bg-[#FCFCF9] dark:bg-[#1E2721] p-4">
+                <p className="text-xs text-[#858579]">Liên kết đạt chuẩn</p>
+                <p className="mt-1 text-2xl font-semibold tabular-nums text-[#087D60] dark:text-[#55C7A6]">{totalLinks}</p>
+              </div>
+            </section>
 
-              return (
-                <EditorialCard
-                  key={res.id}
-                  padding="md"
-                  className="flex flex-col justify-between space-y-4"
-                >
-                  <div className="space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <EditorialBadge tone="sage">{res.source_name}</EditorialBadge>
-                        <span className="text-[11px] font-medium text-[#858579]">
-                          {typeLabel}
-                        </span>
-                      </div>
-                      <EditorialBadge tone={isLinkVerified ? "sage" : "amber"}>
-                        {isLinkVerified ? "LINK_VERIFIED" : "LINK_NOT_VERIFIED"}
-                      </EditorialBadge>
-                    </div>
-
-                    <div>
-                      <h3 className="font-serif text-base font-semibold text-[#30342F] dark:text-[#F1EFE6] leading-snug">
-                        {res.lesson?.title || res.fetched_page_title || "Bài học kiến thức"}
-                      </h3>
-                      <p className="text-xs font-mono text-[#087D60] dark:text-[#55C7A6] mt-0.5 tabular-nums">
-                        Mã: {res.lesson?.code || subject} · {res.lesson?.curriculum?.subject || subject} Lớp{" "}
-                        {res.lesson?.curriculum?.grade || grade}
-                      </p>
-                      {res.fetched_page_title && (
-                        <p className="text-[11px] text-[#858579] mt-1">
-                          Trang đích: {res.fetched_page_title}
-                        </p>
-                      )}
-                      {!isLinkVerified && res.verification_error_code && (
-                        <p className="text-[11px] text-[#7A5418] dark:text-[#E9C98E] mt-1 inline-flex items-center gap-1">
-                          <AlertTriangle className="w-3 h-3 shrink-0" />
-                          <span>Cần kiểm tra URL ({res.verification_error_code})</span>
-                        </p>
-                      )}
-                    </div>
-
-                    {res.usage_notes && (
-                      <p className="text-xs text-[#858579] dark:text-[#9BA59B] leading-relaxed pt-1 border-t border-[#E7E5DB]/70 dark:border-[#2B3730]/70">
-                        {res.usage_notes}
-                      </p>
-                    )}
+            {loading ? (
+              <div className="flex flex-col items-center justify-center gap-3 rounded-3xl border border-[#E7E5DB] dark:border-[#2B3730] bg-[#FCFCF9] dark:bg-[#1E2721] py-20">
+                <Loader2 className="h-8 w-8 animate-spin text-[#087D60]" />
+                <p className="text-sm text-[#858579]">Đang tải danh mục bài học từ StudyHub...</p>
+              </div>
+            ) : error ? (
+              <div className="flex items-center gap-3 rounded-2xl border border-[#E8C5C0] bg-[#F9E8E6] p-5 text-sm text-[#9E382E]">
+                <AlertCircle className="h-5 w-5 shrink-0" /> {error}
+                <button type="button" onClick={loadLibrary} className="ml-auto inline-flex items-center gap-1 rounded-lg bg-white/70 px-3 py-2 text-xs">
+                  <RefreshCw className="h-3.5 w-3.5" /> Thử lại
+                </button>
+              </div>
+            ) : !curriculum ? (
+              <div className="rounded-3xl border border-dashed border-[#CFCDBF] dark:border-[#34443A] bg-[#FCFCF9] dark:bg-[#1E2721] px-6 py-16 text-center">
+                <BookMarked className="mx-auto h-10 w-10 text-[#9A9A8C]" />
+                <h3 className="mt-4 font-serif text-xl font-semibold text-[#30342F] dark:text-[#F1EFE6]">Danh mục {subject} đang được chuẩn bị</h3>
+                <p className="mx-auto mt-2 max-w-lg text-sm leading-6 text-[#858579] dark:text-[#9BA59B]">
+                  Chưa có metadata chương trình lớp 10 · {TEXTBOOK_SERIES} trong cơ sở dữ liệu. StudyHub không tự tạo tên bài hoặc đường dẫn. Danh mục sẽ xuất hiện sau khi dữ liệu chương trình được nhập và duyệt.
+                </p>
+              </div>
+            ) : visibleChapters.length === 0 ? (
+              <div className="rounded-3xl border border-[#E7E5DB] dark:border-[#2B3730] bg-[#FCFCF9] dark:bg-[#1E2721] p-12 text-center text-sm text-[#858579]">
+                Không tìm thấy chương hoặc bài học phù hợp với từ khóa.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-3 px-1">
+                  <div>
+                    <h3 className="font-serif text-xl font-semibold text-[#30342F] dark:text-[#F1EFE6]">{subject} · Mục lục bài học</h3>
+                    <p className="mt-1 text-xs text-[#858579]">{curriculum.title}</p>
                   </div>
-
-                  <div className="flex items-center justify-between pt-3 border-t border-[#E7E5DB] dark:border-[#2B3730]">
-                    <span className="text-[10px] text-[#858579] font-mono tabular-nums">
-                      Cập nhật: {new Date(res.updated_at).toLocaleDateString("vi-VN")}
-                    </span>
-
-                    <div className="flex items-center gap-2">
-                      {canManage && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => setAdminModalResource(res)}
-                            className="p-1.5 rounded-lg text-[#858579] hover:text-[#087D60] hover:bg-[#E4EEE9] dark:hover:bg-[#23382E] transition-colors cursor-pointer"
-                            title="Sửa tài liệu"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(res.id)}
-                            className="p-1.5 rounded-lg text-[#858579] hover:text-[#9E382E] hover:bg-[#F9E8E6] dark:hover:bg-[#35201E] transition-colors cursor-pointer"
-                            title="Xóa tài liệu"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </>
-                      )}
-
-                      <a
-                        href={targetUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-3.5 py-1.5 rounded-xl bg-[#087D60] hover:bg-[#244B3B] dark:bg-[#17A17D] text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                  <span className="text-xs text-[#858579]">{visibleChapters.length} chương</span>
+                </div>
+                {visibleChapters.map((chapter) => {
+                  const isExpanded = expandedChapter === chapter.id;
+                  return (
+                    <article key={chapter.id} className="overflow-hidden rounded-2xl border border-[#E7E5DB] dark:border-[#2B3730] bg-[#FCFCF9] dark:bg-[#1E2721]">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedChapter(isExpanded ? null : chapter.id)}
+                        aria-expanded={isExpanded}
+                        className="flex w-full items-center gap-3 p-4 sm:p-5 text-left"
                       >
-                        <span>Mở liên kết ngoài</span>
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
-                    </div>
-                  </div>
-                </EditorialCard>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Delete Confirmation Modal */}
-        {confirmDeleteId && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#244B3B]/40 dark:bg-black/70 backdrop-blur-xs">
-            <div className="w-full max-w-sm bg-[#FCFCF9] dark:bg-[#1E2721] border border-[#E7E5DB] dark:border-[#2B3730] rounded-2xl p-6 shadow-xl space-y-4 text-center">
-              <div className="w-12 h-12 rounded-full bg-[#F9E8E6] text-[#9E382E] flex items-center justify-center mx-auto">
-                <Trash2 className="w-6 h-6" />
+                        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#E4EEE9] dark:bg-[#23382E] text-[#087D60] dark:text-[#55C7A6]">
+                          <BookOpen className="h-5 w-5" />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-sm font-semibold text-[#30342F] dark:text-[#F1EFE6]">{chapter.title}</span>
+                          <span className="mt-1 block text-xs text-[#858579]">{chapter.lessons.length} bài học trong chương</span>
+                        </span>
+                        {isExpanded ? <ChevronDown className="h-4 w-4 text-[#858579]" /> : <ChevronRight className="h-4 w-4 text-[#858579]" />}
+                      </button>
+                      {isExpanded && (
+                        <div className="border-t border-[#E7E5DB] dark:border-[#2B3730] divide-y divide-[#E7E5DB] dark:divide-[#2B3730]">
+                          {chapter.lessons.length === 0 ? (
+                            <p className="p-5 text-xs text-[#858579]">Chương này chưa có bài học phù hợp với bộ lọc.</p>
+                          ) : chapter.lessons.map((lesson) => (
+                            <div key={lesson.id} className="p-4 sm:px-5 sm:py-4">
+                              <div className="flex flex-wrap items-start justify-between gap-3">
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-[10px] font-mono text-[#087D60] dark:text-[#55C7A6]">{lesson.code}</p>
+                                  <h4 className="mt-1 text-sm font-semibold text-[#30342F] dark:text-[#F1EFE6]">{lesson.title}</h4>
+                                  {lesson.summary && <p className="mt-1 text-xs leading-5 text-[#858579] dark:text-[#9BA59B]">{lesson.summary}</p>}
+                                </div>
+                                <EditorialBadge tone={lesson.resources.length ? "sage" : "amber"}>
+                                  {lesson.resources.length ? `${lesson.resources.length} nguồn` : "Chưa có URL"}
+                                </EditorialBadge>
+                              </div>
+                              {lesson.resources.length > 0 ? (
+                                <div className="mt-3 flex flex-wrap gap-2">
+                                  {lesson.resources.map((resource) => (
+                                    <div key={resource.id} className="inline-flex items-center gap-1.5 rounded-xl border border-[#D9E5DC] dark:border-[#34443A] bg-[#F3F8F4] dark:bg-[#18271F] px-3 py-2">
+                                      <ShieldCheck className="h-3.5 w-3.5 text-[#087D60]" />
+                                      <span className="text-xs font-medium text-[#315B48] dark:text-[#BCE2D1]">{resource.source_name}</span>
+                                      <a
+                                        href={resource.canonical_url || resource.source_url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        aria-label={`Mở tài liệu ${resource.source_name} cho ${lesson.title}`}
+                                        className="ml-1 inline-flex items-center gap-1 text-xs font-semibold text-[#087D60] hover:underline"
+                                      >
+                                        Mở bài <ExternalLink className="h-3 w-3" />
+                                      </a>
+                                      {canManage && (
+                                        <>
+                                          <button type="button" onClick={() => setAdminModalResource(resource)} title="Sửa liên kết" className="ml-1 text-[#858579] hover:text-[#087D60]">
+                                            <Edit2 className="h-3.5 w-3.5" />
+                                          </button>
+                                          <button type="button" onClick={() => setConfirmDeleteId(resource.id)} title="Xóa liên kết" className="text-[#858579] hover:text-[#9E382E]">
+                                            <Trash2 className="h-3.5 w-3.5" />
+                                          </button>
+                                        </>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <p className="mt-3 text-[11px] text-[#96968A]">Chưa có nguồn tham khảo được xác minh. Không hiển thị liên kết dự đoán.</p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
               </div>
-              <h3 className="font-serif text-lg font-semibold text-[#30342F] dark:text-[#F1EFE6]">
-                Xác nhận xóa liên kết học liệu?
-              </h3>
-              <p className="text-xs text-[#858579]">
-                Hành động này sẽ gỡ bỏ liên kết học liệu khỏi hệ thống StudyHub vĩnh viễn.
-              </p>
-              <div className="flex items-center justify-center gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteId(null)}
-                  className="px-4 py-2 rounded-xl bg-[#F5F3E8] dark:bg-[#141A16] text-[#858579] hover:text-[#30342F] text-xs font-medium cursor-pointer"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleDeleteResource(confirmDeleteId)}
-                  className="px-4 py-2 rounded-xl bg-[#9E382E] hover:bg-[#852e26] text-white text-xs font-medium cursor-pointer"
-                >
-                  Xác nhận xóa
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Admin Add/Edit Modal */}
-            {adminModalResource !== undefined && (
-              <AdminResourceModal
-                resource={adminModalResource}
-                lessonsList={lessonsList}
-                onClose={() => setAdminModalResource(undefined)}
-                onSaved={() => {
-                  fetchResources();
-                }}
-              />
             )}
           </>
+        )}
+
+        {confirmDeleteId && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+            <div className="w-full max-w-sm space-y-4 rounded-2xl border border-[#E7E5DB] bg-[#FCFCF9] p-6 text-center shadow-xl">
+              <Trash2 className="mx-auto h-8 w-8 text-[#9E382E]" />
+              <h3 className="font-serif text-lg font-semibold text-[#30342F]">Xóa liên kết học liệu?</h3>
+              <p className="text-xs text-[#858579]">Liên kết này sẽ bị gỡ khỏi thư viện StudyHub.</p>
+              <div className="flex justify-center gap-2">
+                <button type="button" onClick={() => setConfirmDeleteId(null)} className="rounded-xl bg-[#F3F1E6] px-4 py-2 text-xs">Hủy</button>
+                <button type="button" onClick={() => handleDeleteResource(confirmDeleteId)} className="rounded-xl bg-[#9E382E] px-4 py-2 text-xs text-white">Xác nhận xóa</button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {adminModalResource !== undefined && (
+          <AdminResourceModal
+            resource={adminModalResource}
+            lessonsList={lessonsList}
+            onClose={() => setAdminModalResource(undefined)}
+            onSaved={loadLibrary}
+          />
         )}
       </div>
     </div>

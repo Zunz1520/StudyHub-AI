@@ -710,22 +710,27 @@ async function loadFromSupabaseIfAvailable(
       )
       .eq("lesson_id", input.lessonId)
       .eq("verification_status", "verified")
+      .eq("pipeline_status", "LINK_VERIFIED")
+      .order("last_verified_at", { ascending: false })
       .limit(20);
 
-    if (error || !Array.isArray(data)) return [];
+    if (error) throw error;
+    if (!Array.isArray(data)) return [];
 
     const items: DiscoveredResourceItem[] = [];
     for (const row of data as any[]) {
       const rawUrl = String(row.canonical_url || row.source_url || "").trim();
       if (!rawUrl || isSpecificHubOrIndexUrl(rawUrl)) continue;
-      let domain = String(row.verified_domain || "");
-      if (!domain) {
-        try {
-          domain = new URL(rawUrl).hostname.replace(/^www\./, "");
-        } catch {
-          continue;
-        }
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch {
+        continue;
       }
+      if (parsedUrl.protocol !== "https:") continue;
+      let domain = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
+      if (!isPreferredSourceDomain(domain)) continue;
+      if (typeof row.http_status === "number" && (row.http_status < 200 || row.http_status >= 300)) continue;
       const title = String(row.fetched_page_title || `${row.source_name} · ${input.lessonTitle}`);
       const classified = classifyDiscoveredResourceType(title, rawUrl, row.usage_notes);
       items.push({
@@ -751,8 +756,8 @@ async function loadFromSupabaseIfAvailable(
       });
     }
     return items;
-  } catch {
-    return [];
+  } catch (error) {
+    throw error;
   }
 }
 
@@ -807,8 +812,6 @@ export async function discoverLessonResources(
   rawInput: ResourceDiscoveryInput,
   deps: ResourceDiscoveryDependencies = {}
 ): Promise<ResourceDiscoveryResult> {
-  loadDiskCacheOnce();
-  const nowFn = deps.now ?? (() => new Date());
   const subjectCanon = canonicalizeSubject(rawInput.subject) || rawInput.subject.trim();
   const input: ResourceDiscoveryInput = {
     ...rawInput,
@@ -828,40 +831,34 @@ export async function discoverLessonResources(
     topic: input.topic ?? null,
   };
 
-  const cacheKey = buildDiscoveryCacheKey(input);
-  if (!deps.skipCache && !input.forceRefresh) {
-    const cached = memoryCache.get(cacheKey);
-    if (cached && cached.expiresAt > nowFn().getTime()) {
-      return {
-        ...cached.result,
-        fromCache: true,
-      };
-    }
-
-    const dbResources = await loadFromSupabaseIfAvailable(deps.supabaseClient, input);
-    if (dbResources.length > 0) {
-      const dbResult: ResourceDiscoveryResult = {
-        status: "found",
-        fromCache: true,
-        querySummary,
-        plannedQueries: [],
-        resources: dbResources,
-        rejectedCount: 0,
-        message: `Đã tải ${dbResources.length} tài liệu tham khảo đã xác minh.`,
-      };
-      memoryCache.set(cacheKey, {
-        expiresAt: nowFn().getTime() + CACHE_TTL_MS,
-        result: dbResult,
-      });
-      return dbResult;
-    }
+  // This endpoint is intentionally database-only. Never call Gemini or construct URLs here.
+  if (!input.lessonId || !UUID_REGEX.test(input.lessonId)) {
+    return {
+      status: "not_found",
+      fromCache: false,
+      querySummary,
+      plannedQueries: [],
+      resources: [],
+      rejectedCount: 0,
+      message: "Bài học chưa được liên kết với mã học liệu trong hệ thống. Vui lòng chọn bài học từ chương trình học.",
+    };
   }
 
-  let ai: GoogleGenAI;
   try {
-    ai = deps.aiClient ?? getGeminiClient();
+    const resources = await loadFromSupabaseIfAvailable(deps.supabaseClient, input);
+    return {
+      status: resources.length > 0 ? "found" : "not_found",
+      fromCache: false,
+      querySummary,
+      plannedQueries: [],
+      resources,
+      rejectedCount: 0,
+      message: resources.length > 0
+        ? `Đã tìm thấy ${resources.length} tài liệu đã xác minh trong kho học liệu StudyHub.`
+        : "Kho học liệu chưa có liên kết đã xác minh cho bài học này. StudyHub không tự tạo URL thay thế.",
+    };
   } catch (err) {
-    const mapped = err instanceof GeminiServiceError ? err : mapGeminiError(err);
+    console.error("Database-only resource lookup failed:", err);
     return {
       status: "error",
       fromCache: false,
@@ -869,178 +866,8 @@ export async function discoverLessonResources(
       plannedQueries: [],
       resources: [],
       rejectedCount: 0,
-      errorCode: mapped.code,
-      message: mapped.message,
+      errorCode: "RESOURCE_DATABASE_UNAVAILABLE",
+      message: "Hiện chưa thể truy cập kho học liệu. Vui lòng thử lại sau.",
     };
   }
-
-  let plannedQueries: string[] = [];
-  let rawCandidates: CandidateUrlInfo[] = [];
-
-  try {
-    plannedQueries = await planDiscoveryQueriesWithGemini(ai, input);
-    rawCandidates = await runGroundedSearchQueries(ai, plannedQueries, input);
-  } catch (err) {
-    const mapped = err instanceof GeminiServiceError ? err : mapGeminiError(err);
-    return {
-      status: "error",
-      fromCache: false,
-      querySummary,
-      plannedQueries,
-      resources: [],
-      rejectedCount: 0,
-      errorCode: mapped.code,
-      message: mapped.message,
-    };
-  }
-
-  // Deduplicate candidate URLs prior to verification
-  const seenCandidateUrls = new Set<string>();
-  const uniqueCandidates: CandidateUrlInfo[] = [];
-  for (const c of rawCandidates) {
-    const key = normalizeCanonicalKey(c.url);
-    if (!seenCandidateUrls.has(key)) {
-      seenCandidateUrls.add(key);
-      uniqueCandidates.push(c);
-    }
-  }
-
-  const verifyContext: UrlVerificationContext = {
-    subject: input.subject,
-    grade: input.grade,
-    lessonTitle: input.lessonTitle,
-    fetcher: deps.fetcher,
-    dnsLookup: deps.dnsLookup,
-    timeoutMs: 8_000,
-    maxRedirects: 5,
-  };
-
-  // Verify initial grounded URLs
-  const verifications = await mapWithConcurrency(uniqueCandidates.slice(0, 18), 5, async (cand) => ({
-    candidate: cand,
-    verification: await verifyExternalUrl(cand.url, verifyContext),
-  }));
-
-  // If any grounded URL resolved to a preferred-domain hub/category page, inspect its live links
-  const hubExpansionCandidates: CandidateUrlInfo[] = [];
-  for (const item of verifications) {
-    const resolvedUrl = item.verification.finalUrl;
-    if (
-      isPreferredSourceDomain(item.verification.domain) &&
-      (item.verification.errorCode === "GENERIC_CATEGORY_HUB_URL" ||
-        isSpecificHubOrIndexUrl(resolvedUrl))
-    ) {
-      const subLinks = await discoverLessonLinksFromHubPage(resolvedUrl, input, deps);
-      for (const sl of subLinks) {
-        const key = normalizeCanonicalKey(sl.url);
-        if (!seenCandidateUrls.has(key)) {
-          seenCandidateUrls.add(key);
-          hubExpansionCandidates.push(sl);
-        }
-      }
-    }
-  }
-
-  if (hubExpansionCandidates.length > 0) {
-    const expandedVerifications = await mapWithConcurrency(
-      hubExpansionCandidates.slice(0, 10),
-      5,
-      async (cand) => ({
-        candidate: cand,
-        verification: await verifyExternalUrl(cand.url, verifyContext),
-      })
-    );
-    verifications.push(...expandedVerifications);
-  }
-
-  // Filter, score, classify, and deduplicate by final canonical URL
-  const acceptedMap = new Map<
-    string,
-    { score: number; item: DiscoveredResourceItem }
-  >();
-  let rejectedCount = 0;
-
-  for (const { candidate, verification } of verifications) {
-    const evaluation = evaluateCandidateMatch(input, verification);
-    if (!evaluation.accepted) {
-      rejectedCount += 1;
-      continue;
-    }
-
-    const finalUrl = verification.canonicalUrl || verification.finalUrl;
-    const canonicalKey = normalizeCanonicalKey(finalUrl);
-    if (acceptedMap.has(canonicalKey)) continue;
-
-    const title = verification.pageTitle || candidate.groundedTitle || input.lessonTitle;
-    const classified = classifyDiscoveredResourceType(
-      title,
-      finalUrl,
-      verification.description
-    );
-    const nowIso = nowFn().toISOString();
-
-    const resourceItem: DiscoveredResourceItem = {
-      id: crypto.createHash("sha1").update(canonicalKey).digest("hex").slice(0, 16),
-      title,
-      sourceName: detectSourceName(verification.domain),
-      domain: verification.domain,
-      url: finalUrl,
-      canonicalUrl: canonicalKey,
-      subject: input.subject,
-      grade: input.grade,
-      textbookSeries: input.textbookSeries ?? null,
-      chapter: input.chapter ?? null,
-      lessonTitle: input.lessonTitle,
-      resourceType: classified.resourceType,
-      dbResourceType: classified.dbResourceType,
-      httpStatus: verification.httpStatus ?? 200,
-      matchedTextbookSeries: evaluation.matchedTextbookSeries,
-      matchedPreferredSource: isPreferredSourceDomain(verification.domain),
-      snippet: verification.description,
-      discoveredAt: nowIso,
-      verifiedAt: verification.checkedAt,
-    };
-
-    acceptedMap.set(canonicalKey, {
-      score: evaluation.score,
-      item: resourceItem,
-    });
-  }
-
-  const sortedResources = Array.from(acceptedMap.values())
-    .sort((a, b) => b.score - a.score)
-    .map((entry) => entry.item);
-
-  const result: ResourceDiscoveryResult =
-    sortedResources.length > 0
-      ? {
-          status: "found",
-          fromCache: false,
-          querySummary,
-          plannedQueries,
-          resources: sortedResources,
-          rejectedCount,
-          message: `Đã tìm thấy ${sortedResources.length} tài liệu xác minh cho ${input.lessonTitle}.`,
-        }
-      : {
-          status: "not_found",
-          fromCache: false,
-          querySummary,
-          plannedQueries,
-          resources: [],
-          rejectedCount,
-          message:
-            "Không tìm thấy đường dẫn bài học phù hợp và còn hoạt động trên Loigiaihay hoặc VietJack cho bài học này.",
-        };
-
-  if (sortedResources.length > 0 && !deps.skipCache) {
-    memoryCache.set(cacheKey, {
-      expiresAt: nowFn().getTime() + CACHE_TTL_MS,
-      result,
-    });
-    persistDiskCache();
-    await persistMetadataToSupabaseBestEffort(deps.supabaseClient, input, sortedResources);
-  }
-
-  return result;
 }
