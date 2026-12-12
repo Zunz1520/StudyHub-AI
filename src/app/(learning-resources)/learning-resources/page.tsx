@@ -112,6 +112,15 @@ export default function LearningResourcesPage({ onOpenAuth }: LearningResourcesP
     }
     setLoading(true);
     setError(null);
+    if (isDemoMode || !supabaseConfigured) {
+      setCurriculum(null);
+      setChapters([]);
+      setResources([]);
+      setLessonsList([]);
+      setError("Thư viện chương trình chính thức cần phiên đăng nhập Supabase đã xác thực. Chế độ Demo không sử dụng dữ liệu mẫu để giả lập mục lục SGK.");
+      setLoading(false);
+      return;
+    }
     try {
       const query = new URLSearchParams({
         subject,
